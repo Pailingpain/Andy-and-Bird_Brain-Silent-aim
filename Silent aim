@@ -1,0 +1,1080 @@
+--[[
+    Silent Aim GUI with Config System
+    Place in StarterPlayerScripts as a LocalScript
+    
+    Features:
+    - Rectangle Toggle Main GUI
+    - Silent Aim with Wall Check, FOV Drawing, Team Check
+    - Projectile Prediction (Instant + Speed-based)
+    - Config Save/Load/Delete/Set system
+]]
+
+--// Services
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local Workspace = game:GetService("Workspace")
+
+--// Variables
+local LocalPlayer = Players.LocalPlayer
+local Mouse = LocalPlayer:GetMouse()
+local Camera = Workspace.CurrentCamera
+
+--// Configuration Table
+local Config = {
+    SilentAim = {
+        Enabled = false,
+        WallCheck = true,
+        TeamCheck = true,
+        FOVEnabled = true,
+        FOVRadius = 150,
+        FOVColor = Color3.fromRGB(255, 255, 255),
+        HitPart = "Head",
+        Prediction = {
+            Enabled = true,
+            InstantProjectile = false, -- true = no prediction needed
+            ProjectileSpeed = 1000, -- studs per second
+            GravityCompensation = false,
+        }
+    }
+}
+
+--// Config System Storage
+local SavedConfigs = {} -- Stores all saved configs
+local CurrentConfigName = "Default"
+
+--// File System (use writefile/readfile if exploit supports it, otherwise in-memory)
+local FileSystem = {
+    write = (writefile and writefile) or function(path, data) SavedConfigs[path] = data end,
+    read = (readfile and readfile) or function(path) return SavedConfigs[path] end,
+    exists = (isfile and isfile) or function(path) return SavedConfigs[path] ~= nil end,
+    delete = (delfile and delfile) or function(path) SavedConfigs[path] = nil end,
+    list = (listfiles and listfiles) or function() 
+        local list = {}
+        for name, _ in pairs(SavedConfigs) do
+            table.insert(list, name)
+        end
+        return list
+    end,
+}
+
+--// Folder Setup (for exploits with file support)
+local ConfigFolder = "SilentAimConfigs"
+if makefolder and not isfolder(ConfigFolder) then
+    pcall(makefolder, ConfigFolder)
+end
+
+------------------------------------------------------------
+--// FOV CIRCLE (Drawing API)
+------------------------------------------------------------
+local FOVCircle
+local function createFOVCircle()
+    if Drawing then
+        FOVCircle = Drawing.new("Circle")
+        FOVCircle.Thickness = 2
+        FOVCircle.NumSides = 64
+        FOVCircle.Radius = Config.SilentAim.FOVRadius
+        FOVCircle.Filled = false
+        FOVCircle.Visible = false
+        FOVCircle.Color = Config.SilentAim.FOVColor
+        FOVCircle.Transparency = 1
+    end
+end
+createFOVCircle()
+
+------------------------------------------------------------
+--// HELPER FUNCTIONS
+------------------------------------------------------------
+local function getCharacter(player)
+    return player.Character
+end
+
+local function getHumanoid(player)
+    local char = getCharacter(player)
+    return char and char:FindFirstChildOfClass("Humanoid")
+end
+
+local function getHitPart(player)
+    local char = getCharacter(player)
+    if not char then return nil end
+    return char:FindFirstChild(Config.SilentAim.HitPart) or char:FindFirstChild("HumanoidRootPart")
+end
+
+local function isAlive(player)
+    local hum = getHumanoid(player)
+    return hum and hum.Health > 0
+end
+
+local function isVisible(targetPart)
+    if not targetPart then return false end
+    local origin = Camera.CFrame.Position
+    local direction = (targetPart.Position - origin)
+    
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {LocalPlayer.Character, Camera}
+    
+    local result = Workspace:Raycast(origin, direction, rayParams)
+    if not result then return true end
+    return result.Instance:IsDescendantOf(targetPart.Parent)
+end
+
+local function isSameTeam(player)
+    if not Config.SilentAim.TeamCheck then return false end
+    if LocalPlayer.Team and player.Team then
+        return LocalPlayer.Team == player.Team
+    end
+    return false
+end
+
+local function getDistanceFromMouse(targetPart)
+    if not targetPart then return math.huge end
+    local screenPos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+    if not onScreen then return math.huge end
+    local mousePos = UserInputService:GetMouseLocation()
+    return (Vector2.new(screenPos.X, screenPos.Y) - mousePos).Magnitude
+end
+
+------------------------------------------------------------
+--// PROJECTILE PREDICTION
+------------------------------------------------------------
+local function predictPosition(targetPart)
+    if not targetPart then return nil end
+    if not Config.SilentAim.Prediction.Enabled then 
+        return targetPart.Position 
+    end
+    if Config.SilentAim.Prediction.InstantProjectile then
+        return targetPart.Position
+    end
+    
+    local targetVelocity = targetPart.AssemblyLinearVelocity
+    local origin = Camera.CFrame.Position
+    local distance = (targetPart.Position - origin).Magnitude
+    local projectileSpeed = Config.SilentAim.Prediction.ProjectileSpeed
+    
+    -- Time it takes for projectile to reach target
+    local timeToHit = distance / projectileSpeed
+    
+    -- Predicted position
+    local predicted = targetPart.Position + (targetVelocity * timeToHit)
+    
+    -- Gravity compensation (basic)
+    if Config.SilentAim.Prediction.GravityCompensation then
+        local gravity = Workspace.Gravity
+        predicted = predicted + Vector3.new(0, 0.5 * gravity * timeToHit * timeToHit, 0)
+    end
+    
+    return predicted
+end
+
+------------------------------------------------------------
+--// GET CLOSEST TARGET
+------------------------------------------------------------
+local function getClosestTarget()
+    local closestPlayer = nil
+    local closestDistance = Config.SilentAim.FOVRadius
+    
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player == LocalPlayer then continue end
+        if not isAlive(player) then continue end
+        if isSameTeam(player) then continue end
+        
+        local hitPart = getHitPart(player)
+        if not hitPart then continue end
+        
+        if Config.SilentAim.WallCheck and not isVisible(hitPart) then continue end
+        
+        local dist = getDistanceFromMouse(hitPart)
+        if dist < closestDistance then
+            closestDistance = dist
+            closestPlayer = player
+        end
+    end
+    
+    return closestPlayer
+end
+
+------------------------------------------------------------
+--// SILENT AIM HOOK (mousehit/getmousehit)
+------------------------------------------------------------
+local oldNamecall
+oldNamecall = hookmetamethod and hookmetamethod(game, "__namecall", function(self, ...)
+    local args = {...}
+    local method = getnamecallmethod()
+    
+    if Config.SilentAim.Enabled and not checkcaller() then
+        if (method == "GetMouseLocation" or method == "getMouseLocation") then
+            local target = getClosestTarget()
+            if target then
+                local hitPart = getHitPart(target)
+                if hitPart then
+                    local predicted = predictPosition(hitPart)
+                    local screenPos = Camera:WorldToViewportPoint(predicted)
+                    return Vector2.new(screenPos.X, screenPos.Y)
+                end
+            end
+        end
+        
+        if (method == "ScreenPointToRay" or method == "ViewportPointToRay") then
+            local target = getClosestTarget()
+            if target then
+                local hitPart = getHitPart(target)
+                if hitPart then
+                    local predicted = predictPosition(hitPart)
+                    local origin = Camera.CFrame.Position
+                    local direction = (predicted - origin).Unit * 1000
+                    return Ray.new(origin, direction)
+                end
+            end
+        end
+        
+        if (method == "Raycast") then
+            local target = getClosestTarget()
+            if target then
+                local hitPart = getHitPart(target)
+                if hitPart and args[2] and args[3] then
+                    local predicted = predictPosition(hitPart)
+                    local origin = args[2]
+                    args[3] = (predicted - origin)
+                    return oldNamecall(self, table.unpack(args))
+                end
+            end
+        end
+    end
+    
+    return oldNamecall(self, ...)
+end) or nil
+
+-- Fallback: hook mouse.Hit via metatable (for index)
+local oldIndex
+oldIndex = hookmetamethod and hookmetamethod(game, "__index", function(self, key)
+    if Config.SilentAim.Enabled and not checkcaller() then
+        if self == Mouse then
+            if key == "Hit" then
+                local target = getClosestTarget()
+                if target then
+                    local hitPart = getHitPart(target)
+                    if hitPart then
+                        local predicted = predictPosition(hitPart)
+                        return CFrame.new(predicted)
+                    end
+                end
+            elseif key == "Target" then
+                local target = getClosestTarget()
+                if target then
+                    local hitPart = getHitPart(target)
+                    if hitPart then
+                        return hitPart
+                    end
+                end
+            end
+        end
+    end
+    return oldIndex(self, key)
+end) or nil
+
+------------------------------------------------------------
+--// FOV CIRCLE UPDATE
+------------------------------------------------------------
+RunService.RenderStepped:Connect(function()
+    if FOVCircle then
+        FOVCircle.Visible = Config.SilentAim.FOVEnabled and Config.SilentAim.Enabled
+        FOVCircle.Radius = Config.SilentAim.FOVRadius
+        FOVCircle.Color = Config.SilentAim.FOVColor
+        local mousePos = UserInputService:GetMouseLocation()
+        FOVCircle.Position = Vector2.new(mousePos.X, mousePos.Y + 0) -- adjust for GUI inset if needed
+    end
+end)
+
+------------------------------------------------------------
+--// CONFIG SAVE / LOAD / DELETE / SET
+------------------------------------------------------------
+local function tableDeepCopy(t)
+    local copy = {}
+    for k, v in pairs(t) do
+        if type(v) == "table" then
+            copy[k] = tableDeepCopy(v)
+        else
+            copy[k] = v
+        end
+    end
+    return copy
+end
+
+local function SaveConfig(name)
+    if not name or name == "" then return false, "Invalid name" end
+    local data = HttpService:JSONEncode({
+        SilentAim = {
+            Enabled = Config.SilentAim.Enabled,
+            WallCheck = Config.SilentAim.WallCheck,
+            TeamCheck = Config.SilentAim.TeamCheck,
+            FOVEnabled = Config.SilentAim.FOVEnabled,
+            FOVRadius = Config.SilentAim.FOVRadius,
+            HitPart = Config.SilentAim.HitPart,
+            Prediction = Config.SilentAim.Prediction,
+        }
+    })
+    
+    local path = ConfigFolder .. "/" .. name .. ".json"
+    local ok = pcall(function()
+        if writefile then
+            writefile(path, data)
+        else
+            SavedConfigs[name] = data
+        end
+    end)
+    return ok
+end
+
+local function LoadConfig(name)
+    if not name or name == "" then return false end
+    local path = ConfigFolder .. "/" .. name .. ".json"
+    local data
+    local ok = pcall(function()
+        if readfile and isfile and isfile(path) then
+            data = readfile(path)
+        else
+            data = SavedConfigs[name]
+        end
+    end)
+    if not ok or not data then return false end
+    
+    local decoded = HttpService:JSONDecode(data)
+    for k, v in pairs(decoded.SilentAim) do
+        if type(v) == "table" then
+            for k2, v2 in pairs(v) do
+                Config.SilentAim[k][k2] = v2
+            end
+        else
+            Config.SilentAim[k] = v
+        end
+    end
+    CurrentConfigName = name
+    return true
+end
+
+local function DeleteConfig(name)
+    if not name or name == "" then return false end
+    local path = ConfigFolder .. "/" .. name .. ".json"
+    local ok = pcall(function()
+        if delfile and isfile and isfile(path) then
+            delfile(path)
+        else
+            SavedConfigs[name] = nil
+        end
+    end)
+    return ok
+end
+
+local function ListConfigs()
+    local list = {}
+    if listfiles and isfolder and isfolder(ConfigFolder) then
+        for _, file in ipairs(listfiles(ConfigFolder)) do
+            local name = file:match("([^/\\]+)%.json$")
+            if name then table.insert(list, name) end
+        end
+    else
+        for name, _ in pairs(SavedConfigs) do
+            table.insert(list, name)
+        end
+    end
+    return list
+end
+
+------------------------------------------------------------
+--// GUI CREATION
+------------------------------------------------------------
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "SilentAimGUI"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
+
+--// Helper: Create UI Element
+local function create(class, props)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do
+        inst[k] = v
+    end
+    return inst
+end
+
+--// Make Frame Draggable
+local function makeDraggable(topbar, frame)
+    local dragging, dragInput, dragStart, startPos
+    topbar.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = input.Position
+            startPos = frame.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                end
+            end)
+        end
+    end)
+    topbar.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging then
+            local delta = input.Position - dragStart
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+end
+
+------------------------------------------------------------
+--// MAIN GUI (Rectangle Toggle)
+------------------------------------------------------------
+local MainFrame = create("Frame", {
+    Name = "MainFrame",
+    Parent = ScreenGui,
+    Size = UDim2.new(0, 280, 0, 200),
+    Position = UDim2.new(0, 50, 0.5, -100),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 30),
+    BorderSizePixel = 0,
+    Active = true,
+})
+create("UICorner", {Parent = MainFrame, CornerRadius = UDim.new(0, 6)})
+create("UIStroke", {Parent = MainFrame, Color = Color3.fromRGB(60, 60, 70), Thickness = 1})
+
+local TopBar = create("Frame", {
+    Name = "TopBar",
+    Parent = MainFrame,
+    Size = UDim2.new(1, 0, 0, 30),
+    BackgroundColor3 = Color3.fromRGB(35, 35, 45),
+    BorderSizePixel = 0,
+})
+create("UICorner", {Parent = TopBar, CornerRadius = UDim.new(0, 6)})
+
+local TitleLabel = create("TextLabel", {
+    Parent = TopBar,
+    Size = UDim2.new(1, -10, 1, 0),
+    Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1,
+    Text = "Silent Aim",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+makeDraggable(TopBar, MainFrame)
+
+--// Silent Aim Toggle (Rectangle)
+local ToggleButton = create("TextButton", {
+    Name = "ToggleButton",
+    Parent = MainFrame,
+    Size = UDim2.new(1, -20, 0, 40),
+    Position = UDim2.new(0, 10, 0, 45),
+    BackgroundColor3 = Color3.fromRGB(45, 45, 55),
+    BorderSizePixel = 0,
+    Text = "Silent Aim: OFF",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 14,
+    Font = Enum.Font.GothamSemibold,
+    AutoButtonColor = false,
+})
+create("UICorner", {Parent = ToggleButton, CornerRadius = UDim.new(0, 4)})
+local ToggleStroke = create("UIStroke", {Parent = ToggleButton, Color = Color3.fromRGB(80, 80, 90), Thickness = 1})
+
+local function updateToggleVisual()
+    if Config.SilentAim.Enabled then
+        ToggleButton.Text = "Silent Aim: ON"
+        ToggleButton.BackgroundColor3 = Color3.fromRGB(40, 100, 60)
+        ToggleStroke.Color = Color3.fromRGB(60, 200, 100)
+    else
+        ToggleButton.Text = "Silent Aim: OFF"
+        ToggleButton.BackgroundColor3 = Color3.fromRGB(45, 45, 55)
+        ToggleStroke.Color = Color3.fromRGB(80, 80, 90)
+    end
+end
+
+ToggleButton.MouseButton1Click:Connect(function()
+    Config.SilentAim.Enabled = not Config.SilentAim.Enabled
+    updateToggleVisual()
+end)
+
+--// Open Config Button
+local ConfigButton = create("TextButton", {
+    Name = "ConfigButton",
+    Parent = MainFrame,
+    Size = UDim2.new(1, -20, 0, 32),
+    Position = UDim2.new(0, 10, 0, 95),
+    BackgroundColor3 = Color3.fromRGB(55, 80, 130),
+    BorderSizePixel = 0,
+    Text = "Open Configuration",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 13,
+    Font = Enum.Font.GothamSemibold,
+    AutoButtonColor = false,
+})
+create("UICorner", {Parent = ConfigButton, CornerRadius = UDim.new(0, 4)})
+
+--// Config Manager Button
+local ConfigManagerButton = create("TextButton", {
+    Name = "ConfigManagerButton",
+    Parent = MainFrame,
+    Size = UDim2.new(1, -20, 0, 32),
+    Position = UDim2.new(0, 10, 0, 135),
+    BackgroundColor3 = Color3.fromRGB(80, 55, 130),
+    BorderSizePixel = 0,
+    Text = "Config Manager",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 13,
+    Font = Enum.Font.GothamSemibold,
+    AutoButtonColor = false,
+})
+create("UICorner", {Parent = ConfigManagerButton, CornerRadius = UDim.new(0, 4)})
+
+--// Hint label
+create("TextLabel", {
+    Parent = MainFrame,
+    Size = UDim2.new(1, -20, 0, 16),
+    Position = UDim2.new(0, 10, 1, -22),
+    BackgroundTransparency = 1,
+    Text = "Press [RightShift] to toggle GUI",
+    TextColor3 = Color3.fromRGB(140, 140, 150),
+    TextSize = 11,
+    Font = Enum.Font.Gotham,
+})
+
+------------------------------------------------------------
+--// CONFIGURATION GUI (Silent Aim Settings)
+------------------------------------------------------------
+local ConfigFrame = create("Frame", {
+    Name = "ConfigFrame",
+    Parent = ScreenGui,
+    Size = UDim2.new(0, 320, 0, 420),
+    Position = UDim2.new(0, 350, 0.5, -210),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 30),
+    BorderSizePixel = 0,
+    Visible = false,
+    Active = true,
+})
+create("UICorner", {Parent = ConfigFrame, CornerRadius = UDim.new(0, 6)})
+create("UIStroke", {Parent = ConfigFrame, Color = Color3.fromRGB(60, 60, 70), Thickness = 1})
+
+local ConfigTopBar = create("Frame", {
+    Parent = ConfigFrame,
+    Size = UDim2.new(1, 0, 0, 30),
+    BackgroundColor3 = Color3.fromRGB(35, 35, 45),
+    BorderSizePixel = 0,
+})
+create("UICorner", {Parent = ConfigTopBar, CornerRadius = UDim.new(0, 6)})
+
+create("TextLabel", {
+    Parent = ConfigTopBar,
+    Size = UDim2.new(1, -40, 1, 0),
+    Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1,
+    Text = "Silent Aim Configuration",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local CloseConfigBtn = create("TextButton", {
+    Parent = ConfigTopBar,
+    Size = UDim2.new(0, 24, 0, 24),
+    Position = UDim2.new(1, -28, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(180, 60, 60),
+    Text = "X",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+    BorderSizePixel = 0,
+})
+create("UICorner", {Parent = CloseConfigBtn, CornerRadius = UDim.new(0, 4)})
+
+makeDraggable(ConfigTopBar, ConfigFrame)
+
+local ConfigScroll = create("ScrollingFrame", {
+    Parent = ConfigFrame,
+    Size = UDim2.new(1, -10, 1, -40),
+    Position = UDim2.new(0, 5, 0, 35),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90),
+})
+
+local ConfigList = create("UIListLayout", {
+    Parent = ConfigScroll,
+    Padding = UDim.new(0, 6),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+create("UIPadding", {Parent = ConfigScroll, PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), PaddingTop = UDim.new(0, 5)})
+
+--// Helper: Toggle Row
+local function createToggleRow(parent, labelText, default, callback, layoutOrder)
+    local row = create("Frame", {
+        Parent = parent,
+        Size = UDim2.new(1, 0, 0, 32),
+        BackgroundColor3 = Color3.fromRGB(35, 35, 42),
+        BorderSizePixel = 0,
+        LayoutOrder = layoutOrder,
+    })
+    create("UICorner", {Parent = row, CornerRadius = UDim.new(0, 4)})
+    
+    create("TextLabel", {
+        Parent = row,
+        Size = UDim2.new(1, -60, 1, 0),
+        Position = UDim2.new(0, 10, 0, 0),
+        BackgroundTransparency = 1,
+        Text = labelText,
+        TextColor3 = Color3.fromRGB(220, 220, 230),
+        TextSize = 13,
+        Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    
+    local toggle = create("TextButton", {
+        Parent = row,
+        Size = UDim2.new(0, 44, 0, 20),
+        Position = UDim2.new(1, -54, 0.5, -10),
+        BackgroundColor3 = default and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(70, 70, 80),
+        Text = "",
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+    })
+    create("UICorner", {Parent = toggle, CornerRadius = UDim.new(1, 0)})
+    
+    local knob = create("Frame", {
+        Parent = toggle,
+        Size = UDim2.new(0, 16, 0, 16),
+        Position = default and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8),
+        BackgroundColor3 = Color3.fromRGB(240, 240, 245),
+        BorderSizePixel = 0,
+    })
+    create("UICorner", {Parent = knob, CornerRadius = UDim.new(1, 0)})
+    
+    local state = default
+    toggle.MouseButton1Click:Connect(function()
+        state = not state
+        TweenService:Create(toggle, TweenInfo.new(0.15), {
+            BackgroundColor3 = state and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(70, 70, 80)
+        }):Play()
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = state and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+        }):Play()
+        callback(state)
+    end)
+    
+    return row, function(newState)
+        state = newState
+        toggle.BackgroundColor3 = state and Color3.fromRGB(60, 160, 90) or Color3.fromRGB(70, 70, 80)
+        knob.Position = state and UDim2.new(1, -18, 0.5, -8) or UDim2.new(0, 2, 0.5, -8)
+    end
+end
+
+--// Helper: Slider Row
+local function createSliderRow(parent, labelText, min, max, default, callback, layoutOrder)
+    local row = create("Frame", {
+        Parent = parent,
+        Size = UDim2.new(1, 0, 0, 50),
+        BackgroundColor3 = Color3.fromRGB(35, 35, 42),
+        BorderSizePixel = 0,
+        LayoutOrder = layoutOrder,
+    })
+    create("UICorner", {Parent = row, CornerRadius = UDim.new(0, 4)})
+    
+    local label = create("TextLabel", {
+        Parent = row,
+        Size = UDim2.new(1, -10, 0, 20),
+        Position = UDim2.new(0, 10, 0, 4),
+        BackgroundTransparency = 1,
+        Text = labelText .. ": " .. tostring(default),
+        TextColor3 = Color3.fromRGB(220, 220, 230),
+        TextSize = 12,
+        Font = Enum.Font.Gotham,
+        TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    
+    local sliderBg = create("Frame", {
+        Parent = row,
+        Size = UDim2.new(1, -20, 0, 6),
+        Position = UDim2.new(0, 10, 0, 32),
+        BackgroundColor3 = Color3.fromRGB(55, 55, 65),
+        BorderSizePixel = 0,
+    })
+    create("UICorner", {Parent = sliderBg, CornerRadius = UDim.new(1, 0)})
+    
+    local fill = create("Frame", {
+        Parent = sliderBg,
+        Size = UDim2.new((default - min) / (max - min), 0, 1, 0),
+        BackgroundColor3 = Color3.fromRGB(80, 140, 220),
+        BorderSizePixel = 0,
+    })
+    create("UICorner", {Parent = fill, CornerRadius = UDim.new(1, 0)})
+    
+    local dragging = false
+    local function update(input)
+        local relX = math.clamp((input.Position.X - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
+        local val = math.floor(min + (max - min) * relX)
+        fill.Size = UDim2.new(relX, 0, 1, 0)
+        label.Text = labelText .. ": " .. tostring(val)
+        callback(val)
+    end
+    
+    sliderBg.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = true
+            update(input)
+        end
+    end)
+    sliderBg.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then dragging = false end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            update(input)
+        end
+    end)
+    
+    return row
+end
+
+--// Helper: Section Label
+local function createSection(parent, text, layoutOrder)
+    local lbl = create("TextLabel", {
+        Parent = parent,
+        Size = UDim2.new(1, 0, 0, 22),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Color3.fromRGB(120, 170, 230),
+        TextSize = 13,
+        Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        LayoutOrder = layoutOrder,
+    })
+    create("UIPadding", {Parent = lbl, PaddingLeft = UDim.new(0, 5)})
+    return lbl
+end
+
+--// Build Configuration UI
+createSection(ConfigScroll, "── Targeting ──", 1)
+local _, setWallCheck = createToggleRow(ConfigScroll, "Wall Check", Config.SilentAim.WallCheck, function(s) Config.SilentAim.WallCheck = s end, 2)
+local _, setTeamCheck = createToggleRow(ConfigScroll, "Team Check", Config.SilentAim.TeamCheck, function(s) Config.SilentAim.TeamCheck = s end, 3)
+
+createSection(ConfigScroll, "── FOV ──", 4)
+local _, setFOVEnabled = createToggleRow(ConfigScroll, "Show FOV Circle", Config.SilentAim.FOVEnabled, function(s) Config.SilentAim.FOVEnabled = s end, 5)
+createSliderRow(ConfigScroll, "FOV Radius", 30, 600, Config.SilentAim.FOVRadius, function(v) Config.SilentAim.FOVRadius = v end, 6)
+
+createSection(ConfigScroll, "── Prediction ──", 7)
+local _, setPredEnabled = createToggleRow(ConfigScroll, "Enable Prediction", Config.SilentAim.Prediction.Enabled, function(s) Config.SilentAim.Prediction.Enabled = s end, 8)
+local _, setInstant = createToggleRow(ConfigScroll, "Instant Projectile", Config.SilentAim.Prediction.InstantProjectile, function(s) Config.SilentAim.Prediction.InstantProjectile = s end, 9)
+local _, setGravity = createToggleRow(ConfigScroll, "Gravity Compensation", Config.SilentAim.Prediction.GravityCompensation, function(s) Config.SilentAim.Prediction.GravityCompensation = s end, 10)
+createSliderRow(ConfigScroll, "Projectile Speed", 50, 5000, Config.SilentAim.Prediction.ProjectileSpeed, function(v) Config.SilentAim.Prediction.ProjectileSpeed = v end, 11)
+
+ConfigButton.MouseButton1Click:Connect(function()
+    ConfigFrame.Visible = not ConfigFrame.Visible
+end)
+CloseConfigBtn.MouseButton1Click:Connect(function()
+    ConfigFrame.Visible = false
+end)
+
+------------------------------------------------------------
+--// CONFIG MANAGER GUI (Save/Load/Delete/Set)
+------------------------------------------------------------
+local ManagerFrame = create("Frame", {
+    Name = "ManagerFrame",
+    Parent = ScreenGui,
+    Size = UDim2.new(0, 300, 0, 380),
+    Position = UDim2.new(0.5, -150, 0.5, -190),
+    BackgroundColor3 = Color3.fromRGB(25, 25, 30),
+    BorderSizePixel = 0,
+    Visible = false,
+    Active = true,
+})
+create("UICorner", {Parent = ManagerFrame, CornerRadius = UDim.new(0, 6)})
+create("UIStroke", {Parent = ManagerFrame, Color = Color3.fromRGB(60, 60, 70), Thickness = 1})
+
+local ManagerTopBar = create("Frame", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(1, 0, 0, 30),
+    BackgroundColor3 = Color3.fromRGB(35, 35, 45),
+    BorderSizePixel = 0,
+})
+create("UICorner", {Parent = ManagerTopBar, CornerRadius = UDim.new(0, 6)})
+
+create("TextLabel", {
+    Parent = ManagerTopBar,
+    Size = UDim2.new(1, -40, 1, 0),
+    Position = UDim2.new(0, 10, 0, 0),
+    BackgroundTransparency = 1,
+    Text = "Config Manager",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 14,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local CloseManagerBtn = create("TextButton", {
+    Parent = ManagerTopBar,
+    Size = UDim2.new(0, 24, 0, 24),
+    Position = UDim2.new(1, -28, 0, 3),
+    BackgroundColor3 = Color3.fromRGB(180, 60, 60),
+    Text = "X",
+    TextColor3 = Color3.fromRGB(255, 255, 255),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+    BorderSizePixel = 0,
+})
+create("UICorner", {Parent = CloseManagerBtn, CornerRadius = UDim.new(0, 4)})
+makeDraggable(ManagerTopBar, ManagerFrame)
+
+--// Name TextBox
+local NameBox = create("TextBox", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(1, -20, 0, 32),
+    Position = UDim2.new(0, 10, 0, 40),
+    BackgroundColor3 = Color3.fromRGB(40, 40, 50),
+    BorderSizePixel = 0,
+    PlaceholderText = "Enter config name...",
+    PlaceholderColor3 = Color3.fromRGB(140, 140, 150),
+    Text = "",
+    TextColor3 = Color3.fromRGB(230, 230, 240),
+    TextSize = 13,
+    Font = Enum.Font.Gotham,
+    ClearTextOnFocus = false,
+})
+create("UICorner", {Parent = NameBox, CornerRadius = UDim.new(0, 4)})
+create("UIPadding", {Parent = NameBox, PaddingLeft = UDim.new(0, 8)})
+
+--// Status Label
+local StatusLabel = create("TextLabel", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(1, -20, 0, 18),
+    Position = UDim2.new(0, 10, 0, 76),
+    BackgroundTransparency = 1,
+    Text = "Current: " .. CurrentConfigName,
+    TextColor3 = Color3.fromRGB(150, 200, 150),
+    TextSize = 11,
+    Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+--// Buttons row
+local function createMgrBtn(text, posX, color)
+    local btn = create("TextButton", {
+        Parent = ManagerFrame,
+        Size = UDim2.new(0.5, -15, 0, 30),
+        Position = UDim2.new(posX, posX == 0 and 10 or 5, 0, 100),
+        BackgroundColor3 = color,
+        Text = text,
+        TextColor3 = Color3.fromRGB(240, 240, 245),
+        TextSize = 13,
+        Font = Enum.Font.GothamSemibold,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+    })
+    create("UICorner", {Parent = btn, CornerRadius = UDim.new(0, 4)})
+    return btn
+end
+
+local SaveBtn = createMgrBtn("Save", 0, Color3.fromRGB(60, 130, 80))
+local DeleteBtn = createMgrBtn("Delete", 0.5, Color3.fromRGB(150, 60, 60))
+SaveBtn.Position = UDim2.new(0, 10, 0, 100)
+DeleteBtn.Position = UDim2.new(0.5, 5, 0, 100)
+
+local LoadBtn = create("TextButton", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(0.5, -15, 0, 30),
+    Position = UDim2.new(0, 10, 0, 136),
+    BackgroundColor3 = Color3.fromRGB(60, 100, 160),
+    Text = "Load Selected",
+    TextColor3 = Color3.fromRGB(240, 240, 245),
+    TextSize = 13,
+    Font = Enum.Font.GothamSemibold,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+})
+create("UICorner", {Parent = LoadBtn, CornerRadius = UDim.new(0, 4)})
+
+local RefreshBtn = create("TextButton", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(0.5, -15, 0, 30),
+    Position = UDim2.new(0.5, 5, 0, 136),
+    BackgroundColor3 = Color3.fromRGB(100, 100, 110),
+    Text = "Refresh List",
+    TextColor3 = Color3.fromRGB(240, 240, 245),
+    TextSize = 13,
+    Font = Enum.Function and Enum.Font.GothamSemibold or Enum.Font.GothamSemibold,
+    BorderSizePixel = 0,
+    AutoButtonColor = false,
+})
+create("UICorner", {Parent = RefreshBtn, CornerRadius = UDim.new(0, 4)})
+
+--// Saved Configs List ("Set")
+create("TextLabel", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(1, -20, 0, 18),
+    Position = UDim2.new(0, 10, 0, 174),
+    BackgroundTransparency = 1,
+    Text = "Saved Configs (Set):",
+    TextColor3 = Color3.fromRGB(180, 180, 190),
+    TextSize = 12,
+    Font = Enum.Font.GothamBold,
+    TextXAlignment = Enum.TextXAlignment.Left,
+})
+
+local ConfigListFrame = create("ScrollingFrame", {
+    Parent = ManagerFrame,
+    Size = UDim2.new(1, -20, 1, -210),
+    Position = UDim2.new(0, 10, 0, 196),
+    BackgroundColor3 = Color3.fromRGB(20, 20, 25),
+    BorderSizePixel = 0,
+    ScrollBarThickness = 4,
+    CanvasSize = UDim2.new(0, 0, 0, 0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y,
+    ScrollBarImageColor3 = Color3.fromRGB(80, 80, 90),
+})
+create("UICorner", {Parent = ConfigListFrame, CornerRadius = UDim.new(0, 4)})
+
+local ListLayout = create("UIListLayout", {
+    Parent = ConfigListFrame,
+    Padding = UDim.new(0, 4),
+    SortOrder = Enum.SortOrder.LayoutOrder,
+})
+create("UIPadding", {Parent = ConfigListFrame, PaddingTop = UDim.new(0, 4), PaddingLeft = UDim.new(0, 4), PaddingRight = UDim.new(0, 4)})
+
+local SelectedConfig = nil
+
+local function setStatus(msg, color)
+    StatusLabel.Text = msg
+    StatusLabel.TextColor3 = color or Color3.fromRGB(150, 200, 150)
+    task.delay(2.5, function()
+        StatusLabel.Text = "Current: " .. CurrentConfigName
+        StatusLabel.TextColor3 = Color3.fromRGB(150, 200, 150)
+    end)
+end
+
+local function refreshConfigList()
+    for _, child in ipairs(ConfigListFrame:GetChildren()) do
+        if child:IsA("TextButton") then child:Destroy() end
+    end
+    
+    local configs = ListConfigs()
+    if #configs == 0 then
+        local empty = create("TextLabel", {
+            Parent = ConfigListFrame,
+            Size = UDim2.new(1, -8, 0, 24),
+            BackgroundTransparency = 1,
+            Text = "(No saved configs)",
+            TextColor3 = Color3.fromRGB(120, 120, 130),
+            TextSize = 12,
+            Font = Enum.Font.Gotham,
+        })
+    else
+        for i, cfgName in ipairs(configs) do
+            local entry = create("TextButton", {
+                Parent = ConfigListFrame,
+                Size = UDim2.new(1, -8, 0, 26),
+                BackgroundColor3 = Color3.fromRGB(40, 40, 50),
+                Text = "  " .. cfgName,
+                TextColor3 = Color3.fromRGB(220, 220, 230),
+                TextSize = 12,
+                Font = Enum.Font.Gotham,
+                TextXAlignment = Enum.TextXAlignment.Left,
+                BorderSizePixel = 0,
+                LayoutOrder = i,
+                AutoButtonColor = false,
+            })
+            create("UICorner", {Parent = entry, CornerRadius = UDim.new(0, 3)})
+            
+            entry.MouseButton1Click:Connect(function()
+                SelectedConfig = cfgName
+                NameBox.Text = cfgName
+                for _, c in ipairs(ConfigListFrame:GetChildren()) do
+                    if c:IsA("TextButton") then
+                        c.BackgroundColor3 = Color3.fromRGB(40, 40, 50)
+                    end
+                end
+                entry.BackgroundColor3 = Color3.fromRGB(60, 90, 140)
+            end)
+        end
+    end
+end
+
+SaveBtn.MouseButton1Click:Connect(function()
+    local name = NameBox.Text
+    if name == "" then setStatus("Please enter a name", Color3.fromRGB(220, 120, 120)) return end
+    if SaveConfig(name) then
+        CurrentConfigName = name
+        setStatus("Saved: " .. name, Color3.fromRGB(120, 220, 140))
+        refreshConfigList()
+    else
+        setStatus("Save failed", Color3.fromRGB(220, 120, 120))
+    end
+end)
+
+LoadBtn.MouseButton1Click:Connect(function()
+    local name = SelectedConfig or NameBox.Text
+    if not name or name == "" then setStatus("Select or enter a config", Color3.fromRGB(220, 120, 120)) return end
+    if LoadConfig(name) then
+        setStatus("Loaded: " .. name, Color3.fromRGB(120, 220, 140))
+        -- Refresh UI states
+        setWallCheck(Config.SilentAim.WallCheck)
+        setTeamCheck(Config.SilentAim.TeamCheck)
+        setFOVEnabled(Config.SilentAim.FOVEnabled)
+        setPredEnabled(Config.SilentAim.Prediction.Enabled)
+        setInstant(Config.SilentAim.Prediction.InstantProjectile)
+        setGravity(Config.SilentAim.Prediction.GravityCompensation)
+        updateToggleVisual()
+    else
+        setStatus("Load failed", Color3.fromRGB(220, 120, 120))
+    end
+end)
+
+DeleteBtn.MouseButton1Click:Connect(function()
+    local name = SelectedConfig or NameBox.Text
+    if not name or name == "" then setStatus("Select a config", Color3.fromRGB(220, 120, 120)) return end
+    if DeleteConfig(name) then
+        setStatus("Deleted: " .. name, Color3.fromRGB(220, 180, 120))
+        SelectedConfig = nil
+        NameBox.Text = ""
+        refreshConfigList()
+    else
+        setStatus("Delete failed", Color3.fromRGB(220, 120, 120))
+    end
+end)
+
+RefreshBtn.MouseButton1Click:Connect(function()
+    refreshConfigList()
+    setStatus("List refreshed", Color3.fromRGB(150, 200, 220))
+end)
+
+ConfigManagerButton.MouseButton1Click:Connect(function()
+    ManagerFrame.Visible = not ManagerFrame.Visible
+    if ManagerFrame.Visible then refreshConfigList() end
+end)
+CloseManagerBtn.MouseButton1Click:Connect(function()
+    ManagerFrame.Visible = false
+end)
+
+------------------------------------------------------------
+--// KEYBIND - Toggle Main GUI
+------------------------------------------------------------
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if input.KeyCode == Enum.KeyCode.RightShift then
+        MainFrame.Visible = not MainFrame.Visible
+    end
+end)
+
+------------------------------------------------------------
+--// INIT
+------------------------------------------------------------
+updateToggleVisual()
+refreshConfigList()
+print("[SilentAim] Loaded successfully. Press [RightShift] to toggle GUI.")
